@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Einkaufsliste</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#2e7d32">
+<style>
+  :root { --accent:#2e7d32; --dark:#1b5e20; --bg:#f7faf6; --card:#fff; --text:#22301f; --muted:#8a938a; --line:#e3e9e0; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body { margin:0; font-family:system-ui,sans-serif; background:var(--bg); color:var(--text); padding-bottom:80px; }
+  header { background:var(--accent); color:#fff; padding:1rem .9rem .9rem; position:relative; }
+  header h1 { margin:0; font-size:1.2rem; }
+  #userName { position:absolute; top:.6rem; right:.7rem; font-size:.75rem; opacity:.85; cursor:pointer; }
+  main { max-width:640px; margin:0 auto; padding:.8rem; }
+  .addrow { display:flex; gap:.4rem; margin-bottom:.8rem; }
+  .addrow input[name=name] { flex:1; }
+  .addrow input[name=menge] { width:5.5rem; }
+  input, button, select { font:inherit; padding:.55rem .7rem; border:1px solid var(--line); border-radius:10px; background:var(--card); color:var(--text); }
+  button.primary { background:var(--accent); color:#fff; border:none; font-weight:600; }
+  .item { display:flex; align-items:center; gap:.6rem; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:.6rem .7rem; margin-bottom:.4rem; }
+  .item input[type=checkbox] { width:1.3rem; height:1.3rem; accent-color:var(--accent); flex:none; }
+  .item .txt { flex:1; min-width:0; }
+  .item .name { word-break:break-word; }
+  .item .menge { color:var(--muted); font-size:.85rem; }
+  .item .src { font-size:.68rem; color:var(--muted); background:var(--bg); border-radius:6px; padding:.05rem .35rem; margin-left:.3rem; }
+  .item.checked { opacity:.55; }
+  .item.checked .name { text-decoration:line-through; }
+  .item button.del { border:none; background:none; color:var(--muted); font-size:1.05rem; padding:.2rem .4rem; cursor:pointer; }
+  .tools { display:flex; gap:.4rem; flex-wrap:wrap; margin:.8rem 0; }
+  .tools button { font-size:.85rem; padding:.4rem .7rem; }
+  #sync { position:fixed; bottom:0; left:0; right:0; background:var(--dark); color:#fff; text-align:center; font-size:.75rem; padding:.45rem; cursor:pointer; opacity:.92; }
+  .empty { color:var(--muted); text-align:center; padding:1.5rem .5rem; }
+  .hint { font-size:.8rem; color:var(--muted); margin-top:.6rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🛒 Einkaufsliste</h1>
+  <span id="userName" onclick="renameUser()">👤</span>
+</header>
+<main>
+  <div class="addrow">
+    <input name="name" id="fName" placeholder="Was kaufen?" onkeydown="if(event.key==='Enter')addItem()">
+    <input name="menge" id="fMenge" placeholder="Menge">
+    <button class="primary" onclick="addItem()">＋</button>
+  </div>
+  <div id="list"></div>
+  <div class="tools">
+    <button onclick="clearChecked()">Abgehaktes entfernen</button>
+    <button onclick="importRezepte()">📖 Aus Rezepte-App übernehmen</button>
+  </div>
+  <p class="hint">Dein GitHub-Zugang wird automatisch aus der Rezepte-App übernommen (gleiche Domain, gemeinsamer Speicher). Änderungen synchronisieren sich automatisch mit allen Geräten.</p>
+</main>
+<div id="sync" onclick="syncNow()">–</div>
+<script>
+const APP_VERSION = 'v1-basis';
+const TKEY = 'gh-token';
+const USER_KEY = 'rezepte-user-v1';
+const LKEY = 'einkaufsliste-app-v1';
+const REPO = { owner: 'bardenhagennils-tech', repo: 'Rezepte-' };
+const DATA_FILE = 'plan/einkaufsliste-app.json';
+const IMP_FILE = 'plan/einkaufsliste.json';
+let items = [], chk = [], dirty = false, busy = false, pushT = null, lastSync = 0;
+
+function $(id) { return document.getElementById(id); }
+function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function userName() { try { return (JSON.parse(localStorage.getItem(USER_KEY) || 'null') || {}).name || 'Gast'; } catch (e) { return 'Gast'; } }
+function askName() {
+  if (userName() !== 'Gast') return;
+  const n = prompt('Wer bist du? (Abbrechen = Gast)');
+  if (n && n.trim()) { const u = { name: n.trim().slice(0, 30), since: Date.now() }; localStorage.setItem(USER_KEY, JSON.stringify(u)); }
+  $('userName').textContent = '👤 ' + userName();
+}
+function renameUser() {
+  const n = prompt('Dein Name:', userName() === 'Gast' ? '' : userName());
+  if (n === null) return;
+  const u = { name: n.trim().slice(0, 30), since: Date.now() };
+  localStorage.setItem(USER_KEY, JSON.stringify(u));
+  $('userName').textContent = '👤 ' + userName();
+}
+
+function load() {
+  try {
+    const d = JSON.parse(localStorage.getItem(LKEY) || 'null');
+    if (d && Array.isArray(d.items)) { items = d.items; chk = d.chk || []; lastSync = d.updatedAt || 0; }
+  } catch (e) {}
+}
+function saveLocal() {
+  localStorage.setItem(LKEY, JSON.stringify({ updatedAt: Date.now(), by: userName(), items: items, chk: chk }));
+  markDirty();
+}
+function markDirty() { dirty = true; clearTimeout(pushT); pushT = setTimeout(push, 1200); }
+
+async function api(path, opts) {
+  opts = opts || {};
+  const token = localStorage.getItem(TKEY);
+  const headers = Object.assign({}, opts.headers || {});
+  if (token) headers['Authorization'] = 'Bearer ' + token;
+  return fetch('https://api.github.com' + path, Object.assign({}, opts, { headers: headers }));
+}
+async function pull() {
+  if (busy || dirty) return;
+  const token = localStorage.getItem(TKEY);
+  if (!token || !navigator.onLine) { syncLabel('offline'); return; }
+  busy = true;
+  try {
+    const r = await api('/repos/' + REPO.owner + '/' + REPO.repo + '/contents/' + DATA_FILE + '?ref=main', { headers: { Accept: 'application/vnd.github.raw' } });
+    if (r.ok) {
+      const remote = JSON.parse(await r.text());
+      if ((remote.updatedAt || 0) > lastSync) {
+        items = remote.items || []; chk = remote.chk || []; lastSync = remote.updatedAt || 0;
+        localStorage.setItem(LKEY, JSON.stringify({ updatedAt: lastSync, by: remote.by, items: items, chk: chk }));
+        render();
+        syncLabel('von ' + (remote.by || 'anderem Gerät'));
+      }
+    } else if (r.status === 404) syncLabel('neu');
+  } catch (e) { syncLabel('offline'); }
+  busy = false;
+}
+async function push() {
+  if (busy) return;
+  const token = localStorage.getItem(TKEY);
+  if (!token || !navigator.onLine) return;
+  busy = true;
+  try {
+    const d = { updatedAt: Date.now(), by: userName(), items: items, chk: chk };
+    const head = await api('/repos/' + REPO.owner + '/' + REPO.repo + '/contents/' + DATA_FILE + '?ref=main');
+    let sha;
+    if (head.ok) sha = (await head.json()).sha;
+    else if (head.status !== 404) throw new Error('GitHub ' + head.status);
+    const put = await api('/repos/' + REPO.owner + '/' + REPO.repo + '/contents/' + DATA_FILE, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'Einkaufsliste (App) aktualisiert', content: btoa(unescape(encodeURIComponent(JSON.stringify(d)))), sha: sha, branch: 'main' })
+    });
+    if (put.ok) { localStorage.setItem(LKEY, JSON.stringify(d)); dirty = false; lastSync = d.updatedAt; syncLabel('von ' + userName()); }
+  } catch (e) {}
+  busy = false;
+}
+function syncNow() { (dirty ? push() : pull()); }
+function syncLabel(txt) { $('sync').textContent = '🔄 ' + APP_VERSION + ' – ' + txt; }
+
+function slug(s) { return String(s).toLowerCase().replace(/[äöüß]/g, c => ({'ä':'ae','ö':'oe','ü':'ue','ß':'ss'}[c])).replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60); }
+function addItem() {
+  const name = $('fName').value.trim();
+  if (!name) return;
+  items.push({ key: 'frei-' + slug(name) + '-' + Date.now().toString(36), name: name, menge: $('fMenge').value.trim(), quelle: '' });
+  $('fName').value = ''; $('fMenge').value = '';
+  saveLocal(); render();
+}
+function toggleChk(key) {
+  const i = chk.indexOf(key);
+  if (i >= 0) chk.splice(i, 1); else chk.push(key);
+  saveLocal(); render();
+}
+function delItem(key) {
+  items = items.filter(it => it.key !== key);
+  chk = chk.filter(k => k !== key);
+  saveLocal(); render();
+}
+function clearChecked() {
+  const done = new Set(chk);
+  items = items.filter(it => !done.has(it.key));
+  chk = [];
+  saveLocal(); render();
+}
+async function importRezepte() {
+  const token = localStorage.getItem(TKEY);
+  if (!token) { alert('Kein GitHub-Zugang gefunden. Öffne einmal die Rezepte-App, dort ist der Zugang gespeichert.'); return; }
+  try {
+    const r = await api('/repos/' + REPO.owner + '/' + REPO.repo + '/contents/' + IMP_FILE + '?ref=main', { headers: { Accept: 'application/vnd.github.raw' } });
+    if (!r.ok) { alert('Konnte die Rezepte-App-Liste nicht laden (' + r.status + ')'); return; }
+    const d = JSON.parse(await r.text());
+    const sel = d.sel || {};
+    let n = 0;
+    Object.keys(sel).forEach(id => {
+      const key = 'rz-' + id;
+      if (items.some(it => it.key === key)) return;
+      items.push({ key: key, name: id, menge: String(sel[id] || ''), quelle: 'Rezept' });
+      n++;
+    });
+    chk = Array.from(new Set(chk.concat((d.chk || []).map(k => 'rz-' + String(k).split('|')[0]))));
+    saveLocal(); render();
+    alert(n ? n + ' Einträge übernommen. (Rezept-Einträge zeigen erst den Dateinamen, tippe zum Umbenennen auf den Namen.)' : 'Keine neuen Einträge gefunden.');
+  } catch (e) { alert('Import fehlgeschlagen: ' + e.message); }
+}
+
+function render() {
+  const open = items.filter(it => chk.indexOf(it.key) < 0);
+  const done = items.filter(it => chk.indexOf(it.key) >= 0);
+  const row = it =>
+    '<div class="item' + (chk.indexOf(it.key) >= 0 ? ' checked' : '') + '">' +
+    '<input type="checkbox"' + (chk.indexOf(it.key) >= 0 ? ' checked' : '') + ' onchange="toggleChk(\'' + it.key + '\')">' +
+    '<div class="txt" onclick="renameItem(\'' + it.key + '\')"><span class="name">' + esc(it.name) + '</span>' +
+    (it.quelle ? '<span class="src">' + esc(it.quelle) + '</span>' : '') +
+    (it.menge ? '<div class="menge">' + esc(it.menge) + '</div>' : '') + '</div>' +
+    '<button class="del" onclick="delItem(\'' + it.key + '\')">✕</button></div>';
+  $('list').innerHTML = (items.length ? open.map(row).join('') + done.map(row).join('') : '<div class="empty">Liste ist leer. Etwas eintragen oder aus der Rezepte-App übernehmen.</div>');
+}
+function renameItem(key) {
+  const it = items.find(x => x.key === key);
+  if (!it) return;
+  const n = prompt('Name:', it.name);
+  if (n === null) return;
+  it.name = n.trim() || it.name;
+  const m = prompt('Menge:', it.menge || '');
+  if (m !== null) it.menge = m.trim();
+  saveLocal(); render();
+}
+
+load();
+render();
+$('userName').textContent = '👤 ' + userName();
+askName();
+if (location.search) { const q = new URLSearchParams(location.search); if (q.get('title') || q.get('text')) { $('fName').value = (q.get('title') || q.get('text')).trim(); } }
+syncNow();
+</script>
+</body>
+</html>
